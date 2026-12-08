@@ -19,7 +19,7 @@
 //! the out-of-domain ranges of `F2XM1` and `FYL2XP1`.
 
 use super::*;
-use crate::float::Round;
+use crate::Round;
 
 /// The three precision controls, as the vector table names them.
 fn pc(bits: u32) -> Precision {

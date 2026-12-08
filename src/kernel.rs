@@ -725,7 +725,7 @@ pub(super) fn fma(a: Parts, b: Parts, c: Parts, spec: Spec, env: Env) -> (Outcom
     // A 256-bit window whose top is just above whichever term leads. The
     // product's top bit lands at 249 when it leads and the addend's at 249 when
     // it does, so the sum needs 251 bits and has 256.
-    let base = core::cmp::max(pexp + 128, c.exp + 64) - 250;
+    let base = ::core::cmp::max(pexp + 128, c.exp + 64) - 250;
     let place = |v: u128, exp: i32| {
         let shift = exp - base;
         if shift >= 0 {
@@ -754,8 +754,8 @@ pub(super) fn fma(a: Parts, b: Parts, c: Parts, spec: Spec, env: Env) -> (Outcom
 }
 
 /// The ordering of two non-NaN values.
-pub(super) fn compare(a: Parts, b: Parts) -> core::cmp::Ordering {
-    use core::cmp::Ordering;
+pub(super) fn compare(a: Parts, b: Parts) -> ::core::cmp::Ordering {
+    use ::core::cmp::Ordering;
     // A normalised significand always has its top bit at 63, so `(exp, frac)`
     // orders finite magnitudes lexicographically. Zero sorts below every one
     // of them and infinity above.
@@ -792,7 +792,7 @@ pub(super) fn min_max(
     want_min: bool,
     env: Env,
 ) -> (Result<usize, Outcome>, Flags) {
-    use core::cmp::Ordering;
+    use ::core::cmp::Ordering;
     let nan_a = a.class == Class::Nan;
     let nan_b = b.class == Class::Nan;
     let flags = if a.snan || b.snan {

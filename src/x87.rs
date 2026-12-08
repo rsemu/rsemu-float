@@ -804,7 +804,7 @@ fn quiet_nan(p: Parts, env: Env) -> Outcome {
 /// The ordering of two values, or `None` when they are unordered — which
 /// includes an unsupported encoding, since it is not a value at all.
 #[must_use]
-pub fn compare(a: F80, b: F80) -> Option<core::cmp::Ordering> {
+pub fn compare(a: F80, b: F80) -> Option<::core::cmp::Ordering> {
     let (pa, pb) = (decode(a)?, decode(b)?);
     if pa.class == Class::Nan || pb.class == Class::Nan {
         return None;

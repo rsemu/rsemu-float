@@ -149,7 +149,7 @@ fn square_root_is_correctly_rounded() {
     assert_eq!(sqrt::<B64>(d(0.25), RV), (d(0.5), Flags::NONE));
     assert_eq!(sqrt::<B32>(s(9.0), RV), (s(3.0), Flags::NONE));
     let (v, f) = sqrt::<B64>(d(2.0), RV);
-    assert_eq!(v, d(core::f64::consts::SQRT_2));
+    assert_eq!(v, d(::core::f64::consts::SQRT_2));
     assert_eq!(f, Flags::INEXACT);
     let (v, f) = sqrt::<B64>(d(-1.0), RV);
     assert_eq!(v, B64::QUIET_NAN);
@@ -240,12 +240,12 @@ fn comparisons_distinguish_quiet_from_signaling() {
     assert_eq!(compare::<B64>(qnan, d(1.0)), None);
     assert_eq!(
         compare::<B64>(MIN_SUB64, d(0.0)),
-        Some(core::cmp::Ordering::Greater),
+        Some(::core::cmp::Ordering::Greater),
         "a subnormal is larger than zero, which a sloppy magnitude order gets wrong"
     );
     assert_eq!(
         compare::<B64>(d(-1.0), MIN_SUB64 | B64::SIGN),
-        Some(core::cmp::Ordering::Less)
+        Some(::core::cmp::Ordering::Less)
     );
 }
 
@@ -1579,7 +1579,7 @@ fn no_host_float_in_the_implementation() {
     // reads the implementation back and says so — comments and this test file
     // excluded, since both may name the host types freely.
     let sources = [
-        ("mod.rs", include_str!("mod.rs")),
+        ("mod.rs", include_str!("lib.rs")),
         ("kernel.rs", include_str!("kernel.rs")),
         ("binary.rs", include_str!("binary.rs")),
         ("x87.rs", include_str!("x87.rs")),
@@ -1851,12 +1851,12 @@ fn a_complete_remainder_is_always_exact() {
             // |remainder| < |divisor|, and it has the dividend's sign.
             assert_ne!(
                 x87::compare(r.value, F80::ZERO),
-                Some(core::cmp::Ordering::Less),
+                Some(::core::cmp::Ordering::Less),
                 "the remainder has the dividend's sign"
             );
             assert_eq!(
                 x87::compare(r.value, b),
-                Some(core::cmp::Ordering::Less),
+                Some(::core::cmp::Ordering::Less),
                 "ea={ea}"
             );
         }

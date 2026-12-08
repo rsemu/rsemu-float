@@ -29,9 +29,9 @@
 //! schoolbook algorithms (Knuth, *TAOCP* vol. 2 §4.3.1) and the error rules
 //! are first-order interval arithmetic.
 
+use ::core::cmp::Ordering;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cmp::Ordering;
 
 /// An unsigned integer of any size: little-endian `u64` limbs, with no zero
 /// limb at the top, so zero is the empty vector and equality is structural.

@@ -73,6 +73,17 @@
 //! No emulator source of any licence was consulted for any part of this module
 //! (`CLAUDE.md`, provenance).
 
+#![cfg_attr(not(feature = "std"), no_std)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
+
+extern crate alloc;
+
+// Path-preserving imports (rsemu docs/split/design.md §1.1). The code here
+// moved out of the rsemu monolith and still names `crate::core::…`,
+// `crate::dev::…` and so on; these resolve those paths to the crates that
+// hold them now. Transitional: the paths can be rewritten to the direct form
+// at leisure.
+
 pub mod binary;
 pub mod elementary;
 mod kernel;
@@ -304,7 +315,7 @@ impl Flags {
     }
 }
 
-impl core::ops::BitOr for Flags {
+impl ::core::ops::BitOr for Flags {
     type Output = Flags;
     #[inline]
     fn bitor(self, rhs: Flags) -> Flags {
@@ -312,7 +323,7 @@ impl core::ops::BitOr for Flags {
     }
 }
 
-impl core::ops::BitOrAssign for Flags {
+impl ::core::ops::BitOrAssign for Flags {
     #[inline]
     fn bitor_assign(&mut self, rhs: Flags) {
         self.0 |= rhs.0;

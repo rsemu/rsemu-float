@@ -95,7 +95,7 @@
 //! `sin`, `cos`, `atan`, `atanh` and `exp`. No library or emulator source of
 //! any licence was consulted (`CLAUDE.md`, provenance).
 
-use core::cmp::Ordering;
+use ::core::cmp::Ordering;
 
 use super::kernel::{self, Class, Outcome, Parts, Rounded};
 use super::mp::{Ax, Big};

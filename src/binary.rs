@@ -14,7 +14,7 @@ use super::kernel::{self, Class, IntValue, Outcome, Parts, Rounded};
 use super::{Env, Flags, IntOverflow, Spec};
 
 /// A binary interchange format, described by its two field widths.
-pub trait Format: Copy + core::fmt::Debug {
+pub trait Format: Copy + ::core::fmt::Debug {
     /// Width of the trailing significand field: 23 or 52.
     const SIG_BITS: u32;
     /// Width of the exponent field: 8 or 11.
@@ -353,7 +353,7 @@ pub fn fma<F: Format>(a: u64, b: u64, c: u64, env: Env) -> (u64, Flags) {
 /// Raises nothing: the caller decides whether its comparison is the quiet or
 /// the signaling one.
 #[must_use]
-pub fn compare<F: Format>(a: u64, b: u64) -> Option<core::cmp::Ordering> {
+pub fn compare<F: Format>(a: u64, b: u64) -> Option<::core::cmp::Ordering> {
     let (pa, pb) = (decode::<F>(a), decode::<F>(b));
     if pa.class == Class::Nan || pb.class == Class::Nan {
         return None;
@@ -374,7 +374,7 @@ pub fn eq<F: Format>(a: u64, b: u64) -> (bool, Flags) {
         return (false, f);
     }
     (
-        kernel::compare(pa, pb) == core::cmp::Ordering::Equal,
+        kernel::compare(pa, pb) == ::core::cmp::Ordering::Equal,
         Flags::NONE,
     )
 }
@@ -383,7 +383,7 @@ pub fn eq<F: Format>(a: u64, b: u64) -> (bool, Flags) {
 pub fn lt<F: Format>(a: u64, b: u64) -> (bool, Flags) {
     match compare::<F>(a, b) {
         None => (false, Flags::INVALID),
-        Some(ord) => (ord == core::cmp::Ordering::Less, Flags::NONE),
+        Some(ord) => (ord == ::core::cmp::Ordering::Less, Flags::NONE),
     }
 }
 
@@ -391,7 +391,7 @@ pub fn lt<F: Format>(a: u64, b: u64) -> (bool, Flags) {
 pub fn le<F: Format>(a: u64, b: u64) -> (bool, Flags) {
     match compare::<F>(a, b) {
         None => (false, Flags::INVALID),
-        Some(ord) => (ord != core::cmp::Ordering::Greater, Flags::NONE),
+        Some(ord) => (ord != ::core::cmp::Ordering::Greater, Flags::NONE),
     }
 }
 
