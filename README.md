@@ -1,5 +1,10 @@
 # rsemu-float
 
+[![CI](https://github.com/rsemu/rsemu-float/actions/workflows/ci.yml/badge.svg)](https://github.com/rsemu/rsemu-float/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/rsemu-float.svg)](https://crates.io/crates/rsemu-float)
+[![docs.rs](https://img.shields.io/docsrs/rsemu-float)](https://docs.rs/rsemu-float)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 Soft floating point (IEEE 754 binary32/64, x87 extended) for the rsemu emulator's CPU cores.
 
 Part of [rsemu](https://github.com/rsemu/rsemu), a multiplatform emulator in
