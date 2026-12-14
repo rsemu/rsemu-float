@@ -1193,6 +1193,63 @@ fn the_eighty_bit_format_classifies_like_ieee() {
 }
 
 #[test]
+fn x87_rounding_direction_tracks_magnitude_at_each_precision() {
+    use x87::rounded;
+
+    for pc in [Precision::Single, Precision::Double, Precision::Extended] {
+        let low_bit = 1 << (64 - pc.bits());
+        let small_exp = 0x3fff - pc.bits() as u16;
+        for sign in [0, 0x8000] {
+            let one = F80::new(sign | 0x3fff, 1 << 63);
+            let next = F80::new(one.sign_exp, one.sig | low_bit);
+            let half = F80::new(sign | small_exp, 1 << 63);
+            let three_quarters = F80::new(sign | small_exp, 3 << 62);
+            let up = rounded::add_to(one, three_quarters, pc.spec(), X87);
+            assert_eq!(
+                (up.value, up.flags, up.rounded_up),
+                (next, Flags::INEXACT, true)
+            );
+            let tie = rounded::add_to(one, half, pc.spec(), X87);
+            assert_eq!(
+                (tie.value, tie.flags, tie.rounded_up),
+                (one, Flags::INEXACT, false)
+            );
+            assert!(rounded::add_to(next, half, pc.spec(), X87).rounded_up);
+            assert!(!rounded::add_to(next, F80::ZERO, pc.spec(), X87).rounded_up);
+
+            // An increment from all ones carries into the next binade.
+            let predecessor = F80::new(one.sign_exp, 0u64.wrapping_sub(low_bit));
+            let two = F80::new(sign | 0x4000, 1 << 63);
+            let carry = rounded::add_to(predecessor, half, pc.spec(), X87);
+            assert_eq!((carry.value, carry.rounded_up), (two, true));
+        }
+    }
+}
+
+#[test]
+fn x87_rounding_direction_at_the_format_limits() {
+    use x87::rounded;
+
+    let one = e(d(1.0));
+    let two = e(d(2.0));
+    let spec = F80::SPEC;
+    let trunc = X87.round(Round::TowardZero);
+    assert!(rounded::mul_to(F80::MAX_FINITE, two, spec, X87).rounded_up);
+    assert!(!rounded::mul_to(F80::MAX_FINITE, two, spec, trunc).rounded_up);
+    assert!(!rounded::div_to(one, F80::ZERO, spec, X87).rounded_up);
+    assert!(!rounded::div_to(F80::INFINITY, two, spec, X87).rounded_up);
+    assert!(!rounded::sqrt_to(e(d(-1.0)), spec, X87).rounded_up);
+
+    // The least subnormal rounds to zero or itself after scaling.
+    let tiny = F80::new(0, 1);
+    let up = X87.round(Round::TowardPositive);
+    assert!(!rounded::scale(tiny, -1, X87).rounded_up);
+    assert!(rounded::scale(tiny, -1, up).rounded_up);
+    assert!(rounded::round_to_integral(e(d(-1.5)), X87).rounded_up);
+    assert!(!rounded::round_to_integral(e(d(-1.5)), trunc).rounded_up);
+}
+
+#[test]
 fn precision_control_shortens_the_significand_and_not_the_exponent() {
     // 1 + 2^-63 is exactly representable in 64 significand bits and in no
     // shorter one.
@@ -1583,6 +1640,7 @@ fn no_host_float_in_the_implementation() {
         ("kernel.rs", include_str!("kernel.rs")),
         ("binary.rs", include_str!("binary.rs")),
         ("x87.rs", include_str!("x87.rs")),
+        ("x87/rounded.rs", include_str!("x87/rounded.rs")),
         ("elementary.rs", include_str!("elementary.rs")),
         ("mp.rs", include_str!("mp.rs")),
     ];

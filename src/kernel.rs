@@ -87,7 +87,12 @@ pub(super) enum Rounded {
     /// Zero.
     Zero,
     /// `frac * 2^exp`, with `frac` no wider than the [`Spec`]'s precision.
-    Finite { exp: i32, frac: u64 },
+    Finite {
+        exp: i32,
+        frac: u64,
+        /// The last retained digit was incremented before normalization.
+        rounded_up: bool,
+    },
     /// Infinity.
     Inf,
 }
@@ -326,6 +331,17 @@ pub(super) fn store_operand_flags(operands: Flags, env: Env) -> Flags {
 }
 
 impl Outcome {
+    /// Whether the delivered magnitude exceeds the exact one. An infinity
+    /// from overflow counts. Exact infinities and division by zero do not.
+    #[inline]
+    pub(super) fn rounded_up(self, flags: Flags) -> bool {
+        match self {
+            Self::Num(_, Rounded::Finite { rounded_up, .. }) => rounded_up,
+            Self::Num(_, Rounded::Inf) => flags.contains(Flags::OVERFLOW),
+            _ => false,
+        }
+    }
+
     /// Whether this is a NaN, propagated or default.
     #[inline]
     pub(super) fn is_nan(&self) -> bool {
@@ -407,7 +423,8 @@ pub(super) fn round_exact(
     let mut keep = sig >> EXTRA;
     let inexact = rem != 0;
     let mut ulp = exp + EXTRA as i32;
-    if rounds_up(env.round, sign, rem, keep & 1 != 0) {
+    let rounded_up = rounds_up(env.round, sign, rem, keep & 1 != 0);
+    if rounded_up {
         keep += 1;
         if keep >> p != 0 {
             // Carried out of the precision. The bit dropped here is zero —
@@ -449,6 +466,7 @@ pub(super) fn round_exact(
             Rounded::Finite {
                 exp: spec.emax - (p as i32 - 1),
                 frac: u64::MAX >> (64 - p),
+                rounded_up: false,
             }
         };
         return (Outcome::Num(sign, out), Flags::OVERFLOW | Flags::INEXACT);
@@ -482,6 +500,7 @@ pub(super) fn round_exact(
             Rounded::Finite {
                 exp: ulp,
                 frac: keep as u64,
+                rounded_up,
             },
         ),
         flags,
@@ -865,6 +884,7 @@ pub(super) enum IntValue {
         sign: bool,
         magnitude: u128,
         inexact: bool,
+        rounded_up: bool,
     },
 }
 
@@ -877,6 +897,7 @@ pub(super) fn to_integer(p: Parts, env: Env) -> IntValue {
             sign: p.sign,
             magnitude: 0,
             inexact: false,
+            rounded_up: false,
         },
         Class::Finite => {
             // Scale by 2^EXTRA so the same rounding rules as `round_exact`
@@ -889,6 +910,7 @@ pub(super) fn to_integer(p: Parts, env: Env) -> IntValue {
                         sign: p.sign,
                         magnitude: u128::MAX,
                         inexact: false,
+                        rounded_up: false,
                     };
                 }
                 u128::from(p.frac) << shift
@@ -898,13 +920,15 @@ pub(super) fn to_integer(p: Parts, env: Env) -> IntValue {
             let rem = scaled & ((1 << EXTRA) - 1);
             let mut magnitude = scaled >> EXTRA;
             let inexact = rem != 0;
-            if rounds_up(env.round, p.sign, rem, magnitude & 1 != 0) {
+            let rounded_up = rounds_up(env.round, p.sign, rem, magnitude & 1 != 0);
+            if rounded_up {
                 magnitude += 1;
             }
             IntValue::Value {
                 sign: p.sign,
                 magnitude,
                 inexact,
+                rounded_up,
             }
         }
     }

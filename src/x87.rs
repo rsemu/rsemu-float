@@ -28,6 +28,8 @@
 //! Nothing here is wired into a CPU core: this module is the format and its
 //! arithmetic, tested standalone.
 
+pub mod rounded;
+
 use super::binary::Format;
 use super::kernel::{self, Class, IntValue, Outcome, Parts, Rounded};
 use super::{Env, Flags, IntOverflow, Spec};
@@ -366,7 +368,7 @@ pub(super) fn encode(out: Outcome, env: Env) -> F80 {
             sign_exp: sign_exp(sign, EXP_FIELD_MAX),
             sig: INTEGER_BIT,
         },
-        Outcome::Num(sign, Rounded::Finite { exp, frac }) => {
+        Outcome::Num(sign, Rounded::Finite { exp, frac, .. }) => {
             let msb = 63 - frac.leading_zeros();
             let lead = exp + msb as i32;
             if lead >= F80::SPEC.emin() {
@@ -386,6 +388,32 @@ pub(super) fn encode(out: Outcome, env: Env) -> F80 {
     }
 }
 
+/// A result with the direction of the final rounding, as reported by x87.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RoundedResult {
+    /// The result.
+    pub value: F80,
+    /// The exceptions raised, including denormal operands.
+    pub flags: Flags,
+    /// The delivered magnitude exceeds the exact magnitude. This is the
+    /// x87 C1 bit on an inexact result (Intel SDM vol. 1 §8.5.6).
+    pub rounded_up: bool,
+}
+
+impl RoundedResult {
+    pub(super) fn encode(out: Outcome, flags: Flags, env: Env) -> Self {
+        Self {
+            value: encode(out, env),
+            flags,
+            rounded_up: out.rounded_up(flags),
+        }
+    }
+
+    fn pair(self) -> (F80, Flags) {
+        (self.value, self.flags)
+    }
+}
+
 /// Run a two-operand kernel operation, handling the unsupported encodings.
 fn binop(
     a: F80,
@@ -393,16 +421,16 @@ fn binop(
     spec: Spec,
     env: Env,
     op: fn(Parts, Parts, Spec, Env) -> (Outcome, Flags),
-) -> (F80, Flags) {
+) -> RoundedResult {
     let (pa, fa) = unpack(a, env);
     let (pb, fb) = unpack(b, env);
     let (Some(pa), Some(pb)) = (pa, pb) else {
         let f = kernel::with_operand_flags(Flags::INVALID, fa | fb, true, env);
-        return (encode(Outcome::DefaultNan, env), f);
+        return RoundedResult::encode(Outcome::DefaultNan, f, env);
     };
     let (out, f) = op(pa, pb, spec, env);
     let f = kernel::with_operand_flags(f, fa | fb, out.is_nan(), env);
-    (encode(out, env), f)
+    RoundedResult::encode(out, f, env)
 }
 
 /// `a + b` at the given precision control.
@@ -445,33 +473,27 @@ pub fn sqrt(a: F80, pc: Precision, env: Env) -> (F80, Flags) {
 
 /// `a + b`, rounded to `spec`.
 pub fn add_to(a: F80, b: F80, spec: Spec, env: Env) -> (F80, Flags) {
-    binop(a, b, spec, env, |x, y, s, e| kernel::add(x, y, false, s, e))
+    rounded::add_to(a, b, spec, env).pair()
 }
 
 /// `a - b`, rounded to `spec`.
 pub fn sub_to(a: F80, b: F80, spec: Spec, env: Env) -> (F80, Flags) {
-    binop(a, b, spec, env, |x, y, s, e| kernel::add(x, y, true, s, e))
+    rounded::sub_to(a, b, spec, env).pair()
 }
 
 /// `a * b`, rounded to `spec`.
 pub fn mul_to(a: F80, b: F80, spec: Spec, env: Env) -> (F80, Flags) {
-    binop(a, b, spec, env, kernel::mul)
+    rounded::mul_to(a, b, spec, env).pair()
 }
 
 /// `a / b`, rounded to `spec`.
 pub fn div_to(a: F80, b: F80, spec: Spec, env: Env) -> (F80, Flags) {
-    binop(a, b, spec, env, kernel::div)
+    rounded::div_to(a, b, spec, env).pair()
 }
 
 /// The square root of `a`, rounded to `spec`.
 pub fn sqrt_to(a: F80, spec: Spec, env: Env) -> (F80, Flags) {
-    let (pa, fa) = unpack(a, env);
-    let Some(pa) = pa else {
-        return (encode(Outcome::DefaultNan, env), Flags::INVALID | fa);
-    };
-    let (out, f) = kernel::sqrt(pa, spec, env);
-    let f = kernel::with_operand_flags(f, fa, out.is_nan(), env);
-    (encode(out, env), f)
+    rounded::sqrt_to(a, spec, env).pair()
 }
 
 /// Round a value to `spec`, delivering it in the 80-bit format.
@@ -534,38 +556,7 @@ pub fn fma_to(a: F80, b: F80, c: F80, spec: Spec, env: Env) -> (F80, Flags) {
 /// inexact when the value moves — IEEE 754-2019 §5.9's `roundToIntegralExact`,
 /// which is what `FRNDINT` computes.
 pub fn round_to_integral(a: F80, env: Env) -> (F80, Flags) {
-    let (pa, fa) = unpack(a, env);
-    let Some(p) = pa else {
-        return (encode(Outcome::DefaultNan, env), Flags::INVALID | fa);
-    };
-    match p.class {
-        Class::Nan => {
-            let flags = if p.snan { Flags::INVALID } else { Flags::NONE };
-            (encode(quiet_nan(p, env), env), flags | fa)
-        }
-        Class::Inf => (encode(Outcome::Num(p.sign, Rounded::Inf), env), fa),
-        // An exponent of zero or more means the last bit of the significand is
-        // already worth one or more, so the value is an integer and nothing —
-        // not even the rounding direction — can move it.
-        _ if p.exp >= 0 => (a, fa),
-        _ => match kernel::to_integer(p, env) {
-            IntValue::Value {
-                sign,
-                magnitude,
-                inexact,
-            } => {
-                // `to_integer` has already applied the rounding direction, so
-                // what comes back is the integer; re-encoding it is exact and
-                // the only flag left to report is the one it told us about.
-                let (out, f) = kernel::round_exact(sign, 0, magnitude, F80::SPEC, env);
-                let inx = if inexact { Flags::INEXACT } else { Flags::NONE };
-                (encode(out, env), f | inx | fa)
-            }
-            // Unreachable: the other two variants are a NaN and an infinity,
-            // both of which returned above.
-            _ => (encode(Outcome::DefaultNan, env), Flags::INVALID | fa),
-        },
-    }
+    rounded::round_to_integral(a, env).pair()
 }
 
 /// Multiply by a power of two, as `FSCALE` does.
@@ -576,32 +567,7 @@ pub fn round_to_integral(a: F80, env: Env) -> (F80, Flags) {
 /// rounding once is both exact and the only way to get `FSCALE`'s documented
 /// behaviour at the ends of the range (*Intel SDM* volume 2, `FSCALE`).
 pub fn scale(a: F80, by: i64, env: Env) -> (F80, Flags) {
-    let (pa, fa) = unpack(a, env);
-    let Some(p) = pa else {
-        return (encode(Outcome::DefaultNan, env), Flags::INVALID | fa);
-    };
-    match p.class {
-        Class::Nan => {
-            let flags = if p.snan { Flags::INVALID } else { Flags::NONE };
-            (encode(quiet_nan(p, env), env), flags | fa)
-        }
-        Class::Inf => (encode(Outcome::Num(p.sign, Rounded::Inf), env), fa),
-        Class::Zero => (encode(Outcome::Num(p.sign, Rounded::Zero), env), fa),
-        Class::Finite => {
-            // Clamped far outside the exponent range rather than saturated at
-            // its edge, so that a scale of a million still overflows to
-            // infinity while the addition below cannot wrap.
-            let by = by.clamp(-(1 << 20), 1 << 20) as i32;
-            let (out, f) = kernel::round_exact(
-                p.sign,
-                p.exp.saturating_add(by),
-                u128::from(p.frac),
-                F80::SPEC,
-                env,
-            );
-            (encode(out, env), f | fa)
-        }
-    }
+    rounded::scale(a, by, env).pair()
 }
 
 /// Split a value into its exponent and its significand, as `FXTRACT` does.
@@ -931,6 +897,7 @@ pub fn to_signed(v: F80, bits: u32, env: Env) -> (i64, Flags) {
             sign,
             magnitude,
             inexact,
+            ..
         } => {
             let fits = if sign {
                 magnitude <= min_mag
@@ -1027,6 +994,7 @@ pub fn to_packed_bcd(v: F80, env: Env) -> ([u8; 10], Flags) {
             sign,
             magnitude,
             inexact,
+            ..
         } if magnitude <= BCD_MAX => {
             let mut out = [0u8; 10];
             let mut m = magnitude as u64;

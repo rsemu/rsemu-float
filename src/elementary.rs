@@ -99,21 +99,11 @@ use ::core::cmp::Ordering;
 
 use super::kernel::{self, Class, Outcome, Parts, Rounded};
 use super::mp::{Ax, Big};
-use super::x87::{F80, Precision, encode, unpack};
+use super::x87::{F80, Precision, unpack};
 use super::{Env, Flags, Spec};
 
-/// A rounded transcendental result.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Elementary {
-    /// The result.
-    pub value: F80,
-    /// The exceptions it raised, the denormal-operand flag included.
-    pub flags: Flags,
-    /// Whether the delivered magnitude is **greater** than the exact one —
-    /// x87's `C1` after an inexact result ("rounded up", *Intel SDM* volume 1
-    /// §8.1.3.1). False for an exact result.
-    pub rounded_up: bool,
-}
+/// A rounded transcendental result, including the x87 rounding direction.
+pub use super::x87::RoundedResult as Elementary;
 
 /// The first working precision, in bits below the binary point.
 ///
@@ -168,7 +158,7 @@ impl Enclosure {
 
 /// Round the exact value `±sig * 2^exp` (`sig != 0`) and report whether the
 /// rounded magnitude exceeds it.
-fn round_point(neg: bool, sig: &Big, exp: i64, spec: Spec, env: Env) -> (Outcome, Flags, bool) {
+fn round_point(neg: bool, sig: &Big, exp: i64, spec: Spec, env: Env) -> (Outcome, Flags) {
     // `round_exact` takes a `u128`; anything wider is folded down to 126 bits
     // with a sticky bit, which preserves the rounding of any precision up to
     // 123 bits in every direction.
@@ -183,36 +173,11 @@ fn round_point(neg: bool, sig: &Big, exp: i64, spec: Spec, env: Env) -> (Outcome
     // Far outside the format either way, a clamp changes nothing that
     // rounding can see.
     let e = e.clamp(-(1 << 24), 1 << 24) as i32;
-    let (out, flags) = kernel::round_exact(neg, e, s, spec, env);
-    (out, flags, magnitude_above(out, s, e))
-}
-
-/// Whether `out`'s magnitude is greater than `sig * 2^exp`.
-fn magnitude_above(out: Outcome, sig: u128, exp: i32) -> bool {
-    match out {
-        Outcome::Num(_, Rounded::Inf) => true,
-        Outcome::Num(_, Rounded::Finite { exp: re, frac }) => {
-            let a = u128::from(frac);
-            let ta = i64::from(re) + i64::from(128 - a.leading_zeros());
-            let tb = i64::from(exp) + i64::from(128 - sig.leading_zeros());
-            if ta != tb {
-                return ta > tb;
-            }
-            // Same top bit: shift the one with the larger exponent up to the
-            // other's, which cannot overflow because the two now span the
-            // same bits.
-            if re >= exp {
-                (a << (re - exp) as u32) > sig
-            } else {
-                a > (sig << (exp - re) as u32)
-            }
-        }
-        _ => false,
-    }
+    kernel::round_exact(neg, e, s, spec, env)
 }
 
 /// Decide an enclosure, or `None` when its ends round differently.
-fn decide(enc: &Enclosure, spec: Spec, env: Env) -> Option<(Outcome, Flags, bool)> {
+fn decide(enc: &Enclosure, spec: Spec, env: Env) -> Option<(Outcome, Flags)> {
     if enc.mag.is_zero() {
         return None;
     }
@@ -222,7 +187,8 @@ fn decide(enc: &Enclosure, spec: Spec, env: Env) -> Option<(Outcome, Flags, bool
     if enc.mag.cmp(&enc.err) != Ordering::Greater {
         return None;
     }
-    // Strictly outside both ends, at half-unit resolution.
+    // Strictly outside both ends, at half-unit resolution. Outcome equality
+    // includes the direction of rounding, so both ends must agree on C1.
     let lo = enc.mag.sub(&enc.err).shl(1).sub(&Big::from_u64(1));
     let hi = enc.mag.add(&enc.err).shl(1).add_u64(1);
     let a = round_point(enc.neg, &lo, enc.exp - 1, spec, env);
@@ -255,9 +221,9 @@ fn ziv(
     loop {
         let enc = eval(w);
         if let Some(enc) = &enc
-            && let Some((out, flags, up)) = decide(enc, spec, env)
+            && let Some((out, flags)) = decide(enc, spec, env)
         {
-            return finish(out, flags | extra, up, env);
+            return Elementary::encode(out, flags | extra, env);
         }
         if w >= W_MAX {
             // The documented, not expected, exit: round the 8192-bit
@@ -265,21 +231,12 @@ fn ziv(
             if let Some(enc) = enc
                 && !enc.mag.is_zero()
             {
-                let (out, flags, up) = round_point(enc.neg, &enc.mag, enc.exp, spec, env);
-                return finish(out, flags | Flags::INEXACT | extra, up, env);
+                let (out, flags) = round_point(enc.neg, &enc.mag, enc.exp, spec, env);
+                return Elementary::encode(out, flags | Flags::INEXACT | extra, env);
             }
             return invalid(env, extra);
         }
         w *= 2;
-    }
-}
-
-/// Encode a rounded outcome.
-fn finish(out: Outcome, flags: Flags, rounded_up: bool, env: Env) -> Elementary {
-    Elementary {
-        value: encode(out, env),
-        flags,
-        rounded_up,
     }
 }
 
@@ -310,8 +267,8 @@ fn beside(
     } else {
         base.sub(&Big::from_u64(1))
     };
-    let (out, flags, up) = round_point(neg, &rep, e - i64::from(GAP) - 1, rounding_spec(pc), env);
-    finish(out, flags | extra, up, env)
+    let (out, flags) = round_point(neg, &rep, e - i64::from(GAP) - 1, rounding_spec(pc), env);
+    Elementary::encode(out, flags | extra, env)
 }
 
 /// Round an exactly known `±sig * 2^exp`, which may be zero.
@@ -326,13 +283,13 @@ fn exact_value(
     if sig.is_zero() {
         return special(Outcome::Num(neg, Rounded::Zero), extra, env);
     }
-    let (out, flags, up) = round_point(neg, sig, exp, rounding_spec(pc), env);
-    finish(out, flags | extra, up, env)
+    let (out, flags) = round_point(neg, sig, exp, rounding_spec(pc), env);
+    Elementary::encode(out, flags | extra, env)
 }
 
 /// A result that needs no rounding.
 fn special(out: Outcome, flags: Flags, env: Env) -> Elementary {
-    finish(out, flags, false, env)
+    Elementary::encode(out, flags, env)
 }
 
 /// The invalid-operation result: the default NaN, the indefinite on x87.

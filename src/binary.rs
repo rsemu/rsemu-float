@@ -216,7 +216,7 @@ pub(super) fn encode_outcome<F: Format>(out: Outcome, env: Env) -> u64 {
         }
         Outcome::Num(sign, Rounded::Zero) => sign_bit(sign),
         Outcome::Num(sign, Rounded::Inf) => sign_bit(sign) | F::INF,
-        Outcome::Num(sign, Rounded::Finite { exp, frac }) => {
+        Outcome::Num(sign, Rounded::Finite { exp, frac, .. }) => {
             let msb = 63 - frac.leading_zeros();
             let lead = exp + msb as i32;
             if lead >= F::EMIN {
@@ -316,6 +316,7 @@ pub fn round_to_integral<F: Format>(a: u64, env: Env, signal_inexact: bool) -> (
                 sign,
                 magnitude,
                 inexact,
+                ..
             } => {
                 // The operand was not integral, so its magnitude is below the
                 // format's first all-integers value — `2^(p-1)` — and the
@@ -572,6 +573,7 @@ pub fn to_signed_fixed<F: Format>(value: u64, bits: u32, fbits: u32, env: Env) -
             sign,
             magnitude,
             inexact,
+            ..
         } => {
             let fits = if sign {
                 magnitude <= min_mag
@@ -628,6 +630,7 @@ pub fn to_unsigned_fixed<F: Format>(value: u64, bits: u32, fbits: u32, env: Env)
             sign,
             magnitude,
             inexact,
+            ..
         } => {
             if sign && magnitude != 0 {
                 (0, Flags::INVALID | fin)
