@@ -2128,3 +2128,574 @@ fn packed_decimal_converts_exactly_and_out_of_range_is_the_indefinite() {
         ([1, 0, 0, 0, 0, 0, 0, 0, 0, 0], Flags::INEXACT)
     );
 }
+
+// ---------------------------------------------------------------------------
+// x87: an unmasked overflow or underflow
+// ---------------------------------------------------------------------------
+
+/// Both exceptions `x87::trapped` acts on.
+const BOTH: Flags = Flags(Flags::OVERFLOW.0 | Flags::UNDERFLOW.0);
+
+/// The three precisions, widest first.
+const PCS: [Precision; 3] = [Precision::Extended, Precision::Double, Precision::Single];
+
+/// A `RoundedResult`, spelled as its three parts.
+fn rr(sign_exp: u16, sig: u64, flags: Flags, rounded_up: bool) -> x87::RoundedResult {
+    x87::RoundedResult {
+        value: F80::new(sign_exp, sig),
+        flags,
+        rounded_up,
+    }
+}
+
+#[test]
+fn an_unmasked_overflow_delivers_the_result_24576_binades_down() {
+    use x87::trapped;
+    let ovf = Flags::OVERFLOW;
+    let inexact = Flags::OVERFLOW | Flags::INEXACT;
+    let two = F80::new(0x4000, 1 << 63);
+    let one = F80::new(0x3fff, 1 << 63);
+    // 2^16383 * 2 is 2^16384: exact, so overflow alone, at every precision
+    // and in every direction. 16384 - 24576 + 16383 is 0x1fff.
+    for pc in PCS {
+        for round in [Round::TiesEven, Round::TowardZero, Round::TowardPositive] {
+            let r = trapped::mul_to(
+                F80::new(0x7ffe, 1 << 63),
+                two,
+                pc.spec(),
+                X87.round(round),
+                BOTH,
+            );
+            assert_eq!(r, rr(0x1fff, 1 << 63, ovf, false), "{pc:?} {round:?}");
+        }
+    }
+    // The largest number times one overflows only where the precision
+    // control makes it round up to 2^16384 — and toward zero it does not
+    // overflow at all, which is the masked answer and the same call.
+    let max = F80::MAX_FINITE;
+    let ext = trapped::mul_to(max, one, Precision::Extended.spec(), X87, BOTH);
+    assert_eq!(ext, rr(0x7ffe, u64::MAX, Flags::NONE, false));
+    for pc in [Precision::Double, Precision::Single] {
+        let r = trapped::mul_to(max, one, pc.spec(), X87, BOTH);
+        assert_eq!(r, rr(0x1fff, 1 << 63, inexact, true), "{pc:?}");
+        let chop = X87.round(Round::TowardZero);
+        let r = trapped::mul_to(max, one, pc.spec(), chop, BOTH);
+        assert_eq!(r, x87::rounded::mul_to(max, one, pc.spec(), chop));
+        assert_eq!(r.flags, Flags::INEXACT);
+    }
+    // max + max keeps all 64 bits at full precision, and carries into the
+    // next binade when a shorter one rounds it up.
+    let add = |pc: Precision, round| trapped::add_to(max, max, pc.spec(), X87.round(round), BOTH);
+    assert_eq!(
+        add(Precision::Extended, Round::TiesEven),
+        rr(0x1fff, u64::MAX, ovf, false)
+    );
+    assert_eq!(
+        add(Precision::Double, Round::TiesEven),
+        rr(0x2000, 1 << 63, inexact, true)
+    );
+    assert_eq!(
+        add(Precision::Double, Round::TowardZero),
+        rr(0x1fff, 0xffff_ffff_ffff_f800, inexact, false)
+    );
+    assert_eq!(
+        add(Precision::Single, Round::TowardZero),
+        rr(0x1fff, 0xffff_ff00_0000_0000, inexact, false)
+    );
+    // max / 0.3 (`3FFD:999999999999999A`), a quotient with no end.
+    let x = F80::new(0x3ffd, 0x9999_9999_9999_999a);
+    let div = |pc: Precision, round| trapped::div_to(max, x, pc.spec(), X87.round(round), BOTH);
+    assert_eq!(
+        div(Precision::Extended, Round::TiesEven),
+        rr(0x2000, 0xd555_5555_5555_5554, inexact, true)
+    );
+    assert_eq!(
+        div(Precision::Extended, Round::TowardZero),
+        rr(0x2000, 0xd555_5555_5555_5553, inexact, false)
+    );
+    assert_eq!(
+        div(Precision::Double, Round::TiesEven),
+        rr(0x2000, 0xd555_5555_5555_5800, inexact, true)
+    );
+    assert_eq!(
+        div(Precision::Single, Round::TiesEven),
+        rr(0x2000, 0xd555_5500_0000_0000, inexact, false)
+    );
+    assert_eq!(
+        div(Precision::Single, Round::TowardPositive),
+        rr(0x2000, 0xd555_5600_0000_0000, inexact, true)
+    );
+    // A negative result: "rounded up" is away from zero, so toward positive
+    // infinity it is not.
+    let big = F80::new(0x7ffe, 0xfedc_ba98_7654_3211);
+    let neg = F80::new(0xfffe, 0xfedc_ba98_7654_3211);
+    let sub = |pc: Precision, round| trapped::sub_to(neg, big, pc.spec(), X87.round(round), BOTH);
+    assert_eq!(
+        sub(Precision::Extended, Round::TiesEven),
+        rr(0x9fff, 0xfedc_ba98_7654_3211, ovf, false)
+    );
+    assert_eq!(
+        sub(Precision::Single, Round::TiesEven),
+        rr(0x9fff, 0xfedc_bb00_0000_0000, inexact, true)
+    );
+    assert_eq!(
+        sub(Precision::Single, Round::TowardPositive),
+        rr(0x9fff, 0xfedc_ba00_0000_0000, inexact, false)
+    );
+}
+
+#[test]
+fn an_unmasked_underflow_delivers_the_result_24576_binades_up() {
+    use x87::trapped;
+    let unf = Flags::UNDERFLOW;
+    let inexact = Flags::UNDERFLOW | Flags::INEXACT;
+    // 2^-16382 / 3: -16384 + 24576 + 16383 is 0x5fff.
+    let min = F80::new(1, 1 << 63);
+    let three = F80::new(0x4000, 0xc000_0000_0000_0000);
+    let div =
+        |a: F80, pc: Precision, round| trapped::div_to(a, three, pc.spec(), X87.round(round), BOTH);
+    assert_eq!(
+        div(min, Precision::Extended, Round::TiesEven),
+        rr(0x5fff, 0xaaaa_aaaa_aaaa_aaab, inexact, true)
+    );
+    assert_eq!(
+        div(min, Precision::Extended, Round::TowardZero),
+        rr(0x5fff, 0xaaaa_aaaa_aaaa_aaaa, inexact, false)
+    );
+    assert_eq!(
+        div(min, Precision::Double, Round::TiesEven),
+        rr(0x5fff, 0xaaaa_aaaa_aaaa_a800, inexact, false)
+    );
+    assert_eq!(
+        div(min, Precision::Double, Round::TowardPositive),
+        rr(0x5fff, 0xaaaa_aaaa_aaaa_b000, inexact, true)
+    );
+    assert_eq!(
+        div(min, Precision::Single, Round::TiesEven),
+        rr(0x5fff, 0xaaaa_ab00_0000_0000, inexact, true)
+    );
+    let neg_min = F80::new(0x8001, 1 << 63);
+    assert_eq!(
+        div(neg_min, Precision::Extended, Round::TowardPositive),
+        rr(0xdfff, 0xaaaa_aaaa_aaaa_aaaa, inexact, false)
+    );
+    assert_eq!(
+        div(neg_min, Precision::Single, Round::TiesEven),
+        rr(0xdfff, 0xaaaa_ab00_0000_0000, inexact, true)
+    );
+    // A product just under 2^-16383.
+    let a = F80::new(1, 0xc000_0000_0000_0001);
+    let b = F80::new(0x3ffd, 0xaaaa_aaaa_aaaa_aaab);
+    let mul = |pc: Precision, round| trapped::mul_to(a, b, pc.spec(), X87.round(round), BOTH);
+    assert_eq!(
+        mul(Precision::Extended, Round::TiesEven),
+        rr(0x6000, 0x8000_0000_0000_0001, inexact, true)
+    );
+    assert_eq!(
+        mul(Precision::Double, Round::TiesEven),
+        rr(0x6000, 1 << 63, inexact, false)
+    );
+    assert_eq!(
+        mul(Precision::Double, Round::TowardPositive),
+        rr(0x6000, 0x8000_0000_0000_0800, inexact, true)
+    );
+    assert_eq!(
+        mul(Precision::Single, Round::TowardPositive),
+        rr(0x6000, 0x8000_0100_0000_0000, inexact, true)
+    );
+
+    // Tiny is enough: the sum of the two smallest denormals is exact, which
+    // masked is no underflow at all, and unmasked is one — with the result
+    // normalised, and exact at every precision because nothing is rounded
+    // onto a subnormal grid. Masked, the shorter precisions round it to
+    // their coarser grid and lose it entirely.
+    let den = F80::new(0, 1);
+    for pc in PCS {
+        let r = trapped::add_to(den, den, pc.spec(), X87, BOTH);
+        assert_eq!(
+            r,
+            rr(0x5fc3, 1 << 63, unf | Flags::DENORMAL, false),
+            "{pc:?}"
+        );
+    }
+    assert_eq!(
+        x87::rounded::add_to(den, den, Precision::Extended.spec(), X87),
+        rr(0, 2, Flags::DENORMAL, false)
+    );
+    assert_eq!(
+        x87::rounded::add_to(den, den, Precision::Double.spec(), X87),
+        rr(
+            0,
+            0,
+            Flags::DENORMAL | Flags::UNDERFLOW | Flags::INEXACT,
+            false
+        )
+    );
+}
+
+#[test]
+fn only_the_unmasked_exception_changes_the_result() {
+    use x87::trapped;
+    let max = F80::MAX_FINITE;
+    let min = F80::new(1, 1 << 63);
+    let three = F80::new(0x4000, 0xc000_0000_0000_0000);
+    for pc in PCS {
+        let spec = pc.spec();
+        for round in [
+            Round::TiesEven,
+            Round::TowardZero,
+            Round::TowardPositive,
+            Round::TowardNegative,
+        ] {
+            let env = X87.round(round);
+            // Overflow with only underflow unmasked, and the reverse, and
+            // neither: the masked response.
+            let masked = x87::rounded::add_to(max, max, spec, env);
+            assert!(masked.flags.contains(Flags::OVERFLOW));
+            assert_eq!(trapped::add_to(max, max, spec, env, Flags::NONE), masked);
+            assert_eq!(
+                trapped::add_to(max, max, spec, env, Flags::UNDERFLOW),
+                masked
+            );
+            assert_eq!(trapped::add_to(max, max, spec, env, Flags::INEXACT), masked);
+            assert_ne!(
+                trapped::add_to(max, max, spec, env, Flags::OVERFLOW),
+                masked
+            );
+            let masked = x87::rounded::div_to(min, three, spec, env);
+            assert!(masked.flags.contains(Flags::UNDERFLOW));
+            assert_eq!(trapped::div_to(min, three, spec, env, Flags::NONE), masked);
+            assert_eq!(
+                trapped::div_to(min, three, spec, env, Flags::OVERFLOW),
+                masked
+            );
+            assert_ne!(
+                trapped::div_to(min, three, spec, env, Flags::UNDERFLOW),
+                masked
+            );
+            // Operands that decide the result on their own are untouched:
+            // an infinity, a zero divide, a NaN, an unsupported encoding.
+            let x = F80::new(0x3fff, 0xc90f_daa2_2168_c235);
+            for (a, b) in [
+                (F80::INFINITY, x),
+                (x, F80::ZERO),
+                (F80::INDEFINITE, x),
+                (F80::new(0x4000, 1), x),
+                (F80::ZERO, F80::ZERO),
+                (x, x),
+            ] {
+                assert_eq!(
+                    trapped::add_to(a, b, spec, env, BOTH),
+                    x87::rounded::add_to(a, b, spec, env)
+                );
+                assert_eq!(
+                    trapped::sub_to(a, b, spec, env, BOTH),
+                    x87::rounded::sub_to(a, b, spec, env)
+                );
+                assert_eq!(
+                    trapped::mul_to(a, b, spec, env, BOTH),
+                    x87::rounded::mul_to(a, b, spec, env)
+                );
+                assert_eq!(
+                    trapped::div_to(a, b, spec, env, BOTH),
+                    x87::rounded::div_to(a, b, spec, env)
+                );
+            }
+        }
+    }
+}
+
+/// The wrapped result is the masked result of the same operation on operands
+/// moved by the same power of two — an operation that is in range, so the
+/// kernel's ordinary path is the oracle for the unmasked one.
+#[test]
+fn the_wrapped_result_is_the_in_range_result_of_scaled_operands() {
+    use x87::{rounded, trapped};
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    // A normal number with its exponent field in `lo..lo + span`.
+    let mut normal = |lo: u64, span: u64| {
+        let r = next();
+        let sig = match r & 7 {
+            0 => 1 << 63,
+            1 => u64::MAX,
+            2 => (1 << 63) | 1,
+            3 => u64::MAX << ((r >> 8) % 64),
+            _ => next() | (1 << 63),
+        };
+        let sign = ((r >> 3) & 1) << 15;
+        F80::new((sign | (lo + (r >> 16) % span)) as u16, sig)
+    };
+    let shift = |v: F80, by: i64| {
+        let r = rounded::scale(v, by, X87);
+        assert_eq!(r.flags, Flags::NONE, "moving an operand is exact");
+        r.value
+    };
+    let half = i64::from(trapped::BIAS_ADJUST / 2);
+    let full = i64::from(trapped::BIAS_ADJUST);
+    let (mut overflows, mut underflows) = (0u32, 0u32);
+    for i in 0..60_000u32 {
+        let pc = PCS[(i % 3) as usize];
+        let spec = pc.spec();
+        let env = X87.round(match (i / 3) % 4 {
+            0 => Round::TiesEven,
+            1 => Round::TowardZero,
+            2 => Round::TowardPositive,
+            _ => Round::TowardNegative,
+        });
+        // (the unmasked result, the same operation in range, which side)
+        let (got, want, raised) = match (i / 12) % 6 {
+            0 => {
+                // A product above the range: each factor down half way.
+                let (a, b) = (normal(0x5ff0, 0x2000), normal(0x5ff0, 0x2000));
+                (
+                    trapped::mul_to(a, b, spec, env, BOTH),
+                    rounded::mul_to(shift(a, -half), shift(b, -half), spec, env),
+                    Flags::OVERFLOW,
+                )
+            }
+            1 => {
+                // A product below it: each factor up half way.
+                let (a, b) = (normal(1, 0x2010), normal(1, 0x2010));
+                (
+                    trapped::mul_to(a, b, spec, env, BOTH),
+                    rounded::mul_to(shift(a, half), shift(b, half), spec, env),
+                    Flags::UNDERFLOW,
+                )
+            }
+            2 => {
+                // A quotient above: the dividend down, the divisor up.
+                let (a, b) = (normal(0x5ff0, 0x2000), normal(1, 0x2010));
+                (
+                    trapped::div_to(a, b, spec, env, BOTH),
+                    rounded::div_to(shift(a, -half), shift(b, half), spec, env),
+                    Flags::OVERFLOW,
+                )
+            }
+            3 => {
+                // A quotient below: the other way about.
+                let (a, b) = (normal(1, 0x2010), normal(0x5ff0, 0x2000));
+                (
+                    trapped::div_to(a, b, spec, env, BOTH),
+                    rounded::div_to(shift(a, half), shift(b, -half), spec, env),
+                    Flags::UNDERFLOW,
+                )
+            }
+            4 => {
+                // A sum at the top: both terms down the whole way.
+                let (a, b) = (normal(0x7ffe - 3, 4), normal(0x7ffe - 3, 4));
+                (
+                    trapped::add_to(a, b, spec, env, BOTH),
+                    rounded::add_to(shift(a, -full), shift(b, -full), spec, env),
+                    Flags::OVERFLOW,
+                )
+            }
+            _ => {
+                // A difference at the bottom: both terms up the whole way.
+                let (a, b) = (normal(1, 70), normal(1, 70));
+                (
+                    trapped::sub_to(a, b, spec, env, BOTH),
+                    rounded::sub_to(shift(a, full), shift(b, full), spec, env),
+                    Flags::UNDERFLOW,
+                )
+            }
+        };
+        if !got.flags.contains(raised) {
+            // In range after all.
+            continue;
+        }
+        if raised == Flags::OVERFLOW {
+            overflows += 1;
+        } else {
+            underflows += 1;
+        }
+        assert!(
+            !want.flags.contains(Flags::OVERFLOW) && !want.flags.contains(Flags::UNDERFLOW),
+            "the scaled operation is in range"
+        );
+        assert_eq!(got.value, want.value, "case {i}");
+        assert_eq!(got.rounded_up, want.rounded_up, "case {i}");
+        assert_eq!(got.flags, want.flags | raised, "case {i}");
+    }
+    assert!(
+        overflows > 10_000 && underflows > 10_000,
+        "{overflows} {underflows}"
+    );
+}
+
+#[test]
+fn scaling_wraps_once_and_then_gives_up() {
+    use x87::trapped;
+    let one = F80::new(0x3fff, 1 << 63);
+    let x = F80::new(0xbfff, 0xc90f_daa2_2168_c235);
+    // One adjustment is enough up to 2^(16383 + 24576).
+    assert_eq!(
+        trapped::scale(one, 16384, X87, BOTH),
+        rr(0x1fff, 1 << 63, Flags::OVERFLOW, false)
+    );
+    assert_eq!(
+        trapped::scale(x, 40959, X87, BOTH),
+        rr(0xfffe, 0xc90f_daa2_2168_c235, Flags::OVERFLOW, false)
+    );
+    assert_eq!(
+        trapped::scale(x, -16383, X87, BOTH),
+        rr(0xe000, 0xc90f_daa2_2168_c235, Flags::UNDERFLOW, false)
+    );
+    assert_eq!(
+        trapped::scale(x, -40958, X87, BOTH),
+        rr(0x8001, 0xc90f_daa2_2168_c235, Flags::UNDERFLOW, false)
+    );
+    // A denormal operand is normalised on the way.
+    assert_eq!(
+        trapped::scale(F80::new(0, 3), 0, X87, BOTH),
+        rr(
+            0x5fc3,
+            0xc000_0000_0000_0000,
+            Flags::UNDERFLOW | Flags::DENORMAL,
+            false
+        )
+    );
+    // Past that the result is the infinity or the zero, inexact, in every
+    // direction — the infinity counting as rounded up, the zero not.
+    for round in [
+        Round::TiesEven,
+        Round::TowardZero,
+        Round::TowardPositive,
+        Round::TowardNegative,
+    ] {
+        let env = X87.round(round);
+        for by in [40960, 1 << 19, i64::MAX] {
+            assert_eq!(
+                trapped::scale(x, by, env, BOTH),
+                rr(0xffff, 1 << 63, Flags::OVERFLOW | Flags::INEXACT, true),
+                "{round:?} {by}"
+            );
+        }
+        for by in [-40959, -(1 << 19), i64::MIN] {
+            assert_eq!(
+                trapped::scale(x, by, env, BOTH),
+                rr(0x8000, 0, Flags::UNDERFLOW | Flags::INEXACT, false),
+                "{round:?} {by}"
+            );
+        }
+        // Masked, or in range, or not a finite number: the ordinary answer.
+        for (v, by, unmasked) in [
+            (x, 40960, Flags::UNDERFLOW),
+            (x, -40959, Flags::OVERFLOW),
+            (x, 1 << 19, Flags::NONE),
+            (x, 100, BOTH),
+            (F80::INFINITY, -5, BOTH),
+            (F80::ZERO, 1 << 19, BOTH),
+            (F80::INDEFINITE, 1 << 19, BOTH),
+            (F80::new(0x4000, 1), 1 << 19, BOTH),
+        ] {
+            assert_eq!(
+                trapped::scale(v, by, env, unmasked),
+                x87::rounded::scale(v, by, env)
+            );
+        }
+    }
+}
+
+#[test]
+fn an_exact_result_that_is_tiny_is_an_unmasked_underflow() {
+    use x87::trapped;
+    let unchanged = |v: F80| x87::RoundedResult {
+        value: v,
+        flags: Flags::NONE,
+        rounded_up: false,
+    };
+    // A remainder that came out denormal: normalised, 24576 binades up.
+    let den = F80::new(0, 0x2317_2dec_1d71_ee2c);
+    assert_eq!(
+        trapped::exact(den, X87, Flags::UNDERFLOW),
+        rr(0x5fff, 0x8c5c_b7b0_75c7_b8b0, Flags::UNDERFLOW, false)
+    );
+    assert_eq!(
+        trapped::exact(F80::new(0x8000, 1), X87, BOTH),
+        rr(0xdfc2, 1 << 63, Flags::UNDERFLOW, false)
+    );
+    // Masked it is left alone, and so is everything that is not tiny — a
+    // pseudo-denormal included, which is a normal number badly spelled.
+    assert_eq!(trapped::exact(den, X87, Flags::OVERFLOW), unchanged(den));
+    assert_eq!(trapped::exact(den, X87, Flags::NONE), unchanged(den));
+    for v in [
+        F80::new(1, 1 << 63),
+        F80::new(0, 1 << 63),
+        F80::MAX_FINITE,
+        F80::ZERO,
+        F80::new(0x8000, 0),
+        F80::INFINITY,
+        F80::INDEFINITE,
+        F80::new(0x4000, 1),
+    ] {
+        assert_eq!(trapped::exact(v, X87, BOTH), unchanged(v), "{v:?}");
+    }
+}
+
+#[test]
+fn a_store_that_is_tiny_and_exact_is_an_unmasked_underflow() {
+    use x87::trapped;
+    // 2^-149, the smallest binary32 subnormal: exact, so masked it raises
+    // nothing, and unmasked it is an underflow all the same.
+    let tiny32 = F80::new(0x3fff - 149, 1 << 63);
+    assert_eq!(x87::to_binary::<B32>(tiny32, X87), (1, Flags::NONE));
+    assert_eq!(
+        trapped::to_binary::<B32>(tiny32, X87, Flags::UNDERFLOW),
+        (1, Flags::UNDERFLOW)
+    );
+    assert_eq!(
+        trapped::to_binary::<B32>(tiny32, X87, Flags::OVERFLOW),
+        (1, Flags::NONE)
+    );
+    // The same value is nowhere near binary64's subnormals.
+    assert_eq!(
+        trapped::to_binary::<B64>(tiny32, X87, BOTH),
+        x87::to_binary::<B64>(tiny32, X87)
+    );
+    let tiny64 = F80::new(0x3fff - 1023, 0xc000_0000_0000_0000);
+    assert_eq!(
+        trapped::to_binary::<B64>(tiny64, X87, BOTH),
+        (0x000c_0000_0000_0000, Flags::UNDERFLOW)
+    );
+    // Tininess is judged after rounding with an unbounded exponent: the
+    // value just under the smallest normal that rounds up to it is not
+    // tiny, and one that stays under it is.
+    let under = F80::new(0x3fff - 127, u64::MAX);
+    assert_eq!(
+        trapped::to_binary::<B32>(under, X87, BOTH),
+        (0x0080_0000, Flags::INEXACT)
+    );
+    let chop = X87.round(Round::TowardZero);
+    assert_eq!(
+        trapped::to_binary::<B32>(under, chop, BOTH),
+        (0x007f_ffff, Flags::INEXACT | Flags::UNDERFLOW)
+    );
+    // Everything else is `to_binary`'s answer, whatever is unmasked.
+    for v in [
+        F80::new(0x3fff, 1 << 63),
+        F80::MAX_FINITE,
+        F80::new(0, 1),
+        F80::ZERO,
+        F80::INFINITY,
+        F80::INDEFINITE,
+        F80::new(0x4000, 1),
+        F80::new(0x7fff, 0x8000_0000_0000_0001),
+    ] {
+        assert_eq!(
+            trapped::to_binary::<B32>(v, X87, BOTH),
+            x87::to_binary::<B32>(v, X87),
+            "{v:?}"
+        );
+        assert_eq!(
+            trapped::to_binary::<B64>(v, X87, BOTH),
+            x87::to_binary::<B64>(v, X87),
+            "{v:?}"
+        );
+    }
+}

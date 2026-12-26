@@ -87,6 +87,12 @@
 //! instructions — add, subtract, multiply, divide and square root (*Intel SDM*
 //! volume 1 §8.1.5.2) — and no transcendental is on it.
 //!
+//! # An unmasked overflow or underflow
+//!
+//! [`trapped`] has the same functions for a caller that has one of the two
+//! unmasked: the result out of range is delivered with its exponent
+//! adjusted, as `x87::trapped` does for the arithmetic.
+//!
 //! # Sources
 //!
 //! *Intel SDM* volume 2, the instruction pages for the special-operand tables
@@ -95,11 +101,13 @@
 //! `sin`, `cos`, `atan`, `atanh` and `exp`. No library or emulator source of
 //! any licence was consulted (`CLAUDE.md`, provenance).
 
+pub mod trapped;
+
 use ::core::cmp::Ordering;
 
 use super::kernel::{self, Class, Outcome, Parts, Rounded};
 use super::mp::{Ax, Big};
-use super::x87::{F80, Precision, unpack};
+use super::x87::{F80, Precision, trapped as wrapped, unpack};
 use super::{Env, Flags, Spec};
 
 /// A rounded transcendental result, including the x87 rounding direction.
@@ -209,30 +217,73 @@ fn rounding_spec(pc: Precision) -> Spec {
     F80::SPEC.with_precision(pc.bits())
 }
 
+/// What a result is rounded to: a precision, and which of overflow and
+/// underflow the caller has unmasked — see [`trapped`].
+#[derive(Debug, Clone, Copy)]
+struct Target {
+    pc: Precision,
+    unmasked: Flags,
+}
+
+impl From<Precision> for Target {
+    /// Every exception masked: the ordinary result.
+    fn from(pc: Precision) -> Target {
+        Target {
+            pc,
+            unmasked: Flags::NONE,
+        }
+    }
+}
+
+/// Round to a [`Target`], or `None` when `round` cannot decide.
+///
+/// `round` rounds the value in hand to the parameters it is given. With
+/// overflow or underflow unmasked it is asked first for the rounding with an
+/// unbounded exponent, and a result out of range on an unmasked side is
+/// delivered with its exponent adjusted (`x87::trapped`); anything else is
+/// the ordinary rounding.
+fn deliver(
+    to: Target,
+    env: Env,
+    extra: Flags,
+    round: impl Fn(Spec) -> Option<(Outcome, Flags)>,
+) -> Option<Elementary> {
+    let spec = rounding_spec(to.pc);
+    if to.unmasked.contains(Flags::OVERFLOW) || to.unmasked.contains(Flags::UNDERFLOW) {
+        let (out, flags) = round(wrapped::unbounded(spec))?;
+        if let Some(r) = wrapped::wrap(out, flags | extra, spec, to.unmasked, env) {
+            return Some(r);
+        }
+    }
+    let (out, flags) = round(spec)?;
+    Some(Elementary::encode(out, flags | extra, env))
+}
+
 /// Ziv's loop: evaluate at increasing precision until the enclosure decides.
 fn ziv(
-    pc: Precision,
+    to: Target,
     env: Env,
     extra: Flags,
     mut eval: impl FnMut(u32) -> Option<Enclosure>,
 ) -> Elementary {
-    let spec = rounding_spec(pc);
     let mut w = W0;
     loop {
         let enc = eval(w);
         if let Some(enc) = &enc
-            && let Some((out, flags)) = decide(enc, spec, env)
+            && let Some(r) = deliver(to, env, extra, |spec| decide(enc, spec, env))
         {
-            return Elementary::encode(out, flags | extra, env);
+            return r;
         }
         if w >= W_MAX {
             // The documented, not expected, exit: round the 8192-bit
             // approximation itself.
             if let Some(enc) = enc
                 && !enc.mag.is_zero()
+                && let Some(r) = deliver(to, env, extra | Flags::INEXACT, |spec| {
+                    Some(round_point(enc.neg, &enc.mag, enc.exp, spec, env))
+                })
             {
-                let (out, flags) = round_point(enc.neg, &enc.mag, enc.exp, spec, env);
-                return Elementary::encode(out, flags | Flags::INEXACT | extra, env);
+                return r;
             }
             return invalid(env, extra);
         }
@@ -257,7 +308,7 @@ fn beside(
     m: u64,
     e: i64,
     above: bool,
-    pc: Precision,
+    to: Target,
     env: Env,
     extra: Flags,
 ) -> Elementary {
@@ -267,24 +318,22 @@ fn beside(
     } else {
         base.sub(&Big::from_u64(1))
     };
-    let (out, flags) = round_point(neg, &rep, e - i64::from(GAP) - 1, rounding_spec(pc), env);
-    Elementary::encode(out, flags | extra, env)
+    let exp = e - i64::from(GAP) - 1;
+    deliver(to, env, extra, |spec| {
+        Some(round_point(neg, &rep, exp, spec, env))
+    })
+    .unwrap_or_else(|| invalid(env, extra))
 }
 
 /// Round an exactly known `±sig * 2^exp`, which may be zero.
-fn exact_value(
-    neg: bool,
-    sig: &Big,
-    exp: i64,
-    pc: Precision,
-    env: Env,
-    extra: Flags,
-) -> Elementary {
+fn exact_value(neg: bool, sig: &Big, exp: i64, to: Target, env: Env, extra: Flags) -> Elementary {
     if sig.is_zero() {
         return special(Outcome::Num(neg, Rounded::Zero), extra, env);
     }
-    let (out, flags) = round_point(neg, sig, exp, rounding_spec(pc), env);
-    Elementary::encode(out, flags | extra, env)
+    deliver(to, env, extra, |spec| {
+        Some(round_point(neg, sig, exp, spec, env))
+    })
+    .unwrap_or_else(|| invalid(env, extra))
 }
 
 /// A result that needs no rounding.
@@ -604,23 +653,23 @@ enum Trig {
 /// make; this computes `sin x` for any finite `x`.
 #[must_use]
 pub fn sin(a: F80, pc: Precision, env: Env) -> Elementary {
-    trig(a, Trig::Sin, pc, env)
+    trig(a, Trig::Sin, pc.into(), env)
 }
 
 /// `cos x` — `FCOS`. `cos ±0 = +1` exactly.
 #[must_use]
 pub fn cos(a: F80, pc: Precision, env: Env) -> Elementary {
-    trig(a, Trig::Cos, pc, env)
+    trig(a, Trig::Cos, pc.into(), env)
 }
 
 /// `tan x` — the value `FPTAN` leaves under the `1.0` it pushes.
 #[must_use]
 pub fn tan(a: F80, pc: Precision, env: Env) -> Elementary {
-    trig(a, Trig::Tan, pc, env)
+    trig(a, Trig::Tan, pc.into(), env)
 }
 
 /// The three trigonometric functions.
-fn trig(a: F80, which: Trig, pc: Precision, env: Env) -> Elementary {
+fn trig(a: F80, which: Trig, to: Target, env: Env) -> Elementary {
     let (p, fa) = unpack(a, env);
     let Some(p) = p else {
         return invalid(env, fa);
@@ -629,7 +678,7 @@ fn trig(a: F80, which: Trig, pc: Precision, env: Env) -> Elementary {
         Class::Nan => nan(&[p], env, fa),
         Class::Inf => invalid(env, fa),
         Class::Zero => match which {
-            Trig::Cos => exact_value(false, &Big::from_u64(1), 0, pc, env, fa),
+            Trig::Cos => exact_value(false, &Big::from_u64(1), 0, to, env, fa),
             _ => zero(p.sign, fa, env),
         },
         Class::Finite => {
@@ -640,12 +689,12 @@ fn trig(a: F80, which: Trig, pc: Precision, env: Env) -> Elementary {
                 // 1 - cos x < x^2/2 < 2^-81. All under the 2^-72 `beside`
                 // needs.
                 return match which {
-                    Trig::Sin => beside(p.sign, m, e, false, pc, env, fa),
-                    Trig::Tan => beside(p.sign, m, e, true, pc, env, fa),
-                    Trig::Cos => beside(false, 1 << 63, -63, false, pc, env, fa),
+                    Trig::Sin => beside(p.sign, m, e, false, to, env, fa),
+                    Trig::Tan => beside(p.sign, m, e, true, to, env, fa),
+                    Trig::Cos => beside(false, 1 << 63, -63, false, to, env, fa),
                 };
             }
-            ziv(pc, env, fa, |w| {
+            ziv(to, env, fa, |w| {
                 let (q, r) = reduce(m, e, w);
                 let (s, c) = sin_cos_series(&r, w);
                 // x = k pi/2 + r with k = q (mod 4).
@@ -691,13 +740,18 @@ fn trig(a: F80, which: Trig, pc: Precision, env: Env) -> Elementary {
 /// gives `-1`, exactly, as the manual's table says.
 #[must_use]
 pub fn exp2m1(a: F80, pc: Precision, env: Env) -> Elementary {
+    exp2m1_to(a, pc.into(), env)
+}
+
+/// [`exp2m1`], to a [`Target`].
+fn exp2m1_to(a: F80, to: Target, env: Env) -> Elementary {
     let (p, fa) = unpack(a, env);
     let Some(p) = p else {
         return invalid(env, fa);
     };
     match p.class {
         Class::Nan => nan(&[p], env, fa),
-        Class::Inf if p.sign => exact_value(true, &Big::from_u64(1), 0, pc, env, fa),
+        Class::Inf if p.sign => exact_value(true, &Big::from_u64(1), 0, to, env, fa),
         Class::Inf => inf(false, fa, env),
         Class::Zero => zero(p.sign, fa, env),
         Class::Finite => {
@@ -706,7 +760,7 @@ pub fn exp2m1(a: F80, pc: Precision, env: Env) -> Elementary {
             if top < 0 {
                 // |x| < 1: 2^x - 1 = x * K(x), K in [1/2, 1], so the
                 // enclosure is relative to the result however small x is.
-                return ziv(pc, env, fa, |w| {
+                return ziv(to, env, fa, |w| {
                     let x = fixed_of(p.sign, m, e, w);
                     let k = exp2m1_ratio(&x, &ln2(w), w);
                     Some(Enclosure::scaled(
@@ -717,18 +771,18 @@ pub fn exp2m1(a: F80, pc: Precision, env: Env) -> Elementary {
                     ))
                 });
             }
-            exp2m1_wide(p.sign, m, e, pc, env, fa)
+            exp2m1_wide(p.sign, m, e, to, env, fa)
         }
     }
 }
 
 /// `2^x - 1` for `|x| >= 1`.
-fn exp2m1_wide(neg: bool, m: u64, e: i64, pc: Precision, env: Env, fa: Flags) -> Elementary {
+fn exp2m1_wide(neg: bool, m: u64, e: i64, to: Target, env: Env, fa: Flags) -> Elementary {
     // Far enough out the answer is decided without computing anything:
     // above 2^16384 every value overflows alike, and below -1 + 2^-200 every
     // value is within `beside`'s gap of -1.
-    let overflow = |env: Env| exact_value(false, &Big::from_u64(1), 1 << 20, pc, env, fa);
-    let near_minus_one = |env: Env| beside(true, 1 << 63, -63, false, pc, env, fa);
+    let overflow = |env: Env| exact_value(false, &Big::from_u64(1), 1 << 20, to, env, fa);
+    let near_minus_one = |env: Env| beside(true, 1 << 63, -63, false, to, env, fa);
     // x = ±(n + g) with n integral and g in [0, 1) exact at 64 bits.
     // |x| >= 1 puts the top bit at or above 2^0, so e >= -63; e >= 0 means
     // |x| >= 2^63, which is decided by the two cases below.
@@ -748,10 +802,10 @@ fn exp2m1_wide(neg: bool, m: u64, e: i64, pc: Precision, env: Env, fa: Flags) ->
         // An integer: 2^n - 1, or -(1 - 2^-n), both exact.
         let v = Big::pow2(n).sub(&Big::from_u64(1));
         let exp = if neg { -(n as i64) } else { 0 };
-        return exact_value(neg, &v, exp, pc, env, fa);
+        return exact_value(neg, &v, exp, to, env, fa);
     }
     let ge = if e < 0 { e } else { 0 };
-    ziv(pc, env, fa, |w| {
+    ziv(to, env, fa, |w| {
         let one = Ax::int(1, w);
         let l = ln2(w);
         if neg {
@@ -788,6 +842,11 @@ fn exp2m1_wide(neg: bool, m: u64, e: i64, pc: Precision, env: Env, fa: Flags) ->
 /// and there is no division by zero.
 #[must_use]
 pub fn atan2(y: F80, x: F80, pc: Precision, env: Env) -> Elementary {
+    atan2_to(y, x, pc.into(), env)
+}
+
+/// [`atan2`], to a [`Target`].
+fn atan2_to(y: F80, x: F80, to: Target, env: Env) -> Elementary {
     let (py, fy) = unpack(y, env);
     let (px, fx) = unpack(x, env);
     let fl = fy | fx;
@@ -799,7 +858,7 @@ pub fn atan2(y: F80, x: F80, pc: Precision, env: Env) -> Elementary {
     }
     let sy = py.sign;
     let pi_times = |num: u64, shift: u64| {
-        ziv(pc, env, fl, |w| {
+        ziv(to, env, fl, |w| {
             let v = pi(w).mul_u64(num).shr(shift);
             Some(Enclosure::fixed(if sy { v.negated() } else { v }, w))
         })
@@ -827,12 +886,12 @@ pub fn atan2(y: F80, x: F80, pc: Precision, env: Env) -> Elementary {
                 zero(sy, fl, env)
             }
         }
-        _ => atan2_finite(&py, &px, pc, env, fl),
+        _ => atan2_finite(&py, &px, to, env, fl),
     }
 }
 
 /// `atan2` of two finite non-zero operands.
-fn atan2_finite(py: &Parts, px: &Parts, pc: Precision, env: Env, fl: Flags) -> Elementary {
+fn atan2_finite(py: &Parts, px: &Parts, to: Target, env: Env, fl: Flags) -> Elementary {
     let (my, ey) = norm(py);
     let (mx, ex) = norm(px);
     let (sy, sx) = (py.sign, px.sign);
@@ -857,14 +916,14 @@ fn atan2_finite(py: &Parts, px: &Parts, pc: Precision, env: Env, fl: Flags) -> E
         } else {
             q.shl(1).add_u64(1)
         };
-        return exact_value(sy, &rep, ey - ex - 75, pc, env, fl);
+        return exact_value(sy, &rep, ey - ex - 75, to, env, fl);
     }
     let (mn, en, md, ed) = if swap {
         (mx, ex, my, ey)
     } else {
         (my, ey, mx, ex)
     };
-    ziv(pc, env, fl, |w| {
+    ziv(to, env, fl, |w| {
         // q = |num| / |den| in (0, 1] at scale w; |num| <= |den| makes
         // en <= ed, so the shift is at most w.
         let shift = i64::from(w) + en - ed;
@@ -910,6 +969,11 @@ fn atan2_finite(py: &Parts, px: &Parts, pc: Precision, env: Env, fl: Flags) -> E
 /// infinity whose sign is `y`'s, flipped when `x < 1`.
 #[must_use]
 pub fn y_log2_x(y: F80, x: F80, pc: Precision, env: Env) -> Elementary {
+    y_log2_x_to(y, x, pc.into(), env)
+}
+
+/// [`y_log2_x`], to a [`Target`].
+fn y_log2_x_to(y: F80, x: F80, to: Target, env: Env) -> Elementary {
     let (py, fy) = unpack(y, env);
     let (px, fx) = unpack(x, env);
     let fl = fy | fx;
@@ -950,7 +1014,7 @@ pub fn y_log2_x(y: F80, x: F80, pc: Precision, env: Env) -> Elementary {
         return zero(sy, fl, env);
     }
     let (my, ey) = norm(&py);
-    y_log2(sy, my, ey, &Big::from_u64(mx), ex, pc, env, fl)
+    y_log2(sy, my, ey, &Big::from_u64(mx), ex, to, env, fl)
 }
 
 /// `±my 2^ey * log2(big 2^e)`, for a finite non-zero `y` and a positive
@@ -962,7 +1026,7 @@ fn y_log2(
     ey: i64,
     big: &Big,
     e: i64,
-    pc: Precision,
+    to: Target,
     env: Env,
     fl: Flags,
 ) -> Elementary {
@@ -970,9 +1034,9 @@ fn y_log2(
     if let Log2::Exact(n) = log2_of(big, e, None, 0) {
         // A power of two: y * n is a product of integers, rounded once.
         let v = ybig.mul_u64(n.unsigned_abs());
-        return exact_value(sy != (n < 0), &v, ey, pc, env, fl);
+        return exact_value(sy != (n < 0), &v, ey, to, env, fl);
     }
-    ziv(pc, env, fl, |w| {
+    ziv(to, env, fl, |w| {
         let Log2::Approx(l) = log2_of(big, e, Some(&ln2(w)), w) else {
             return None;
         };
@@ -994,6 +1058,11 @@ fn y_log2(
 /// `1 + x = 0` divides by zero like a zero one.
 #[must_use]
 pub fn y_log2_1p_x(y: F80, x: F80, pc: Precision, env: Env) -> Elementary {
+    y_log2_1p_x_to(y, x, pc.into(), env)
+}
+
+/// [`y_log2_1p_x`], to a [`Target`].
+fn y_log2_1p_x_to(y: F80, x: F80, to: Target, env: Env) -> Elementary {
     let (py, fy) = unpack(y, env);
     let (px, fx) = unpack(x, env);
     let fl = fy | fx;
@@ -1047,7 +1116,7 @@ pub fn y_log2_1p_x(y: F80, x: F80, pc: Precision, env: Env) -> Elementary {
     let inside = top < -1 || (top == -1 && !sx);
     if inside {
         let k = Big::from_u64(my).mul_u64(mx);
-        return ziv(pc, env, fl, |w| {
+        return ziv(to, env, fl, |w| {
             let xf = fixed_of(sx, mx, ex, w);
             let h = log2_ratio(&xf, &ln2(w), w)?;
             Some(Enclosure::scaled(sy != sx, &h, &k, ey + ex - i64::from(w)))
@@ -1065,7 +1134,7 @@ pub fn y_log2_1p_x(y: F80, x: F80, pc: Precision, env: Env) -> Elementary {
         };
         (v, ex)
     };
-    y_log2(sy, my, ey, &big, e, pc, env, fl)
+    y_log2(sy, my, ey, &big, e, to, env, fl)
 }
 
 #[cfg(test)]

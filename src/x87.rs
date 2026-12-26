@@ -24,11 +24,17 @@
 //!   says so, while keeping the 15-bit exponent range. That is a [`Spec`] with
 //!   a shortened precision, the extended `emax`, and the subnormal grid that
 //!   follows from the two — see [`Precision::spec`].
+//! * **An unmasked overflow or underflow still has a result** (§8.5.4,
+//!   §8.5.5): the exact result rounded with an unbounded exponent and moved
+//!   24576 binades back into range, where the masked response would be an
+//!   infinity or a denormal. Every function above the [`trapped`] module is
+//!   the masked response; [`trapped`] takes the masks and returns either.
 //!
 //! Nothing here is wired into a CPU core: this module is the format and its
 //! arithmetic, tested standalone.
 
 pub mod rounded;
+pub mod trapped;
 
 use super::binary::Format;
 use super::kernel::{self, Class, IntValue, Outcome, Parts, Rounded};

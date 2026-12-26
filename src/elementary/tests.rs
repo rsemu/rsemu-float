@@ -1127,3 +1127,257 @@ fn the_four_directions_bracket_one_value_on_many_arguments() {
     }
     assert_eq!(checked, 280);
 }
+
+// ---------------------------------------------------------------------------
+// With overflow or underflow unmasked
+// ---------------------------------------------------------------------------
+
+/// Both exceptions [`trapped`] acts on.
+const BOTH: Flags = Flags(Flags::OVERFLOW.0 | Flags::UNDERFLOW.0);
+
+/// A result, spelled as its three parts.
+fn rr(sign_exp: u16, sig: u64, flags: Flags, rounded_up: bool) -> Elementary {
+    Elementary {
+        value: F80::new(sign_exp, sig),
+        flags,
+        rounded_up,
+    }
+}
+
+#[test]
+fn a_tiny_result_is_adjusted_when_underflow_is_unmasked() {
+    let x87 = Env::X87;
+    let ext = Precision::Extended;
+    let tiny = Flags::UNDERFLOW | Flags::INEXACT;
+    // sin x = x(1 - d) and tan x = x(1 + d) for a denormal x, d far below
+    // an ulp: the result is x normalised, 24576 binades up, or its
+    // neighbour on the side the direction picks.
+    let den = F80::new(0, 0x096f_d44e_8f13_e902);
+    let at = F80::new(0x5ffd, 0x96fd_44e8_f13e_9020);
+    let below = F80::new(0x5ffd, 0x96fd_44e8_f13e_901f);
+    let above = F80::new(0x5ffd, 0x96fd_44e8_f13e_9021);
+    let d = Flags::DENORMAL;
+    for (round, sin, tan) in [
+        (Round::TiesEven, (at, true), (at, false)),
+        (Round::TowardZero, (below, false), (at, false)),
+        (Round::TowardNegative, (below, false), (at, false)),
+        (Round::TowardPositive, (at, true), (above, true)),
+    ] {
+        let env = x87.round(round);
+        let expect = |(v, up): (F80, bool)| rr(v.sign_exp, v.sig, tiny | d, up);
+        assert_eq!(trapped::sin(den, ext, env, BOTH), expect(sin), "{round:?}");
+        assert_eq!(trapped::tan(den, ext, env, BOTH), expect(tan), "{round:?}");
+        // Masked, or only overflow unmasked: the denormal answer.
+        assert_eq!(
+            trapped::sin(den, ext, env, Flags::OVERFLOW),
+            super::sin(den, ext, env)
+        );
+        assert_eq!(
+            trapped::tan(den, ext, env, Flags::NONE),
+            super::tan(den, ext, env)
+        );
+        // The cosine is nowhere near either end.
+        assert_eq!(trapped::cos(den, ext, env, BOTH), super::cos(den, ext, env));
+    }
+    // Tiny is judged after rounding: the sine of the smallest normal number
+    // rounds to nearest back up to it, which is in range.
+    let min = F80::new(1, 1 << 63);
+    assert_eq!(
+        trapped::sin(min, ext, x87, BOTH),
+        rr(1, 1 << 63, Flags::INEXACT, true)
+    );
+    assert_eq!(
+        trapped::sin(min, ext, x87.round(Round::TowardZero), BOTH),
+        rr(0x6000, u64::MAX, tiny, false)
+    );
+    // 2^x - 1 = x ln 2 (1 + ...): ln 2 is 0.B17217F7D1CF79AB C9E3..., and x
+    // is -2^-16382.
+    let neg_min = F80::new(0x8001, 1 << 63);
+    assert_eq!(
+        trapped::exp2m1(neg_min, ext, x87, BOTH),
+        rr(0xe000, 0xb172_17f7_d1cf_79ac, tiny, true)
+    );
+    assert_eq!(
+        trapped::exp2m1(neg_min, ext, x87.round(Round::TowardZero), BOTH),
+        rr(0xe000, 0xb172_17f7_d1cf_79ab, tiny, false)
+    );
+    // atan(y / x) of a quotient this small is the quotient, less a little:
+    // 2^-16382 / 3, and one both operands were read back from a processor
+    // with (AMD Zen 5: `5FF8:D57CF39EF7097815`, `UE PE`).
+    let three = F80::new(0x4000, 0xc000_0000_0000_0000);
+    assert_eq!(
+        trapped::atan2(min, three, ext, x87.round(Round::TowardZero), BOTH),
+        rr(0x5fff, 0xaaaa_aaaa_aaaa_aaaa, tiny, false)
+    );
+    assert_eq!(
+        trapped::atan2(
+            F80::new(3, 0xae3c_cd5b_6e33_0d43),
+            F80::new(0x4009, 0xd0ee_f61e_d42e_a8b0),
+            ext,
+            x87,
+            BOTH
+        ),
+        rr(0x5ff8, 0xd57c_f39e_f709_7815, tiny, false)
+    );
+}
+
+/// `y log2 x` and `y log2(1 + x)` are linear in `y`, so moving `y` by a
+/// power of two moves the result by exactly that: the masked, in-range
+/// result of the moved `y` is what the unmasked one has to be.
+#[test]
+fn the_logarithms_out_of_range_are_the_in_range_result_of_a_scaled_y() {
+    let x87 = Env::X87;
+    let ext = Precision::Extended;
+    let adjust = i64::from(crate::x87::trapped::BIAS_ADJUST);
+    let shift = |v: F80, by: i64| {
+        let r = crate::x87::rounded::scale(v, by, x87);
+        assert_eq!(r.flags, Flags::NONE);
+        r.value
+    };
+    let mut seed = 0x243f_6a88_85a3_08d3u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let (mut over, mut under) = (0, 0);
+    for i in 0..400u32 {
+        let env = x87.round(match i % 4 {
+            0 => Round::TiesEven,
+            1 => Round::TowardZero,
+            2 => Round::TowardPositive,
+            _ => Round::TowardNegative,
+        });
+        let sig = next() | (1 << 63);
+        let sign = (next() as u16) & 0x8000;
+        // (y, x, the function, how far y moves, which side)
+        let (y, x, plus_one, by, raised) = match (i / 4) % 4 {
+            // A huge y and an x whose logarithm is over 2^13.
+            0 => (
+                F80::new(sign | (0x7ff2 + (next() % 12) as u16), sig),
+                F80::new(0x3fff + 9000 + (next() % 7000) as u16, next() | (1 << 63)),
+                false,
+                -adjust,
+                Flags::OVERFLOW,
+            ),
+            // A y at the bottom and an x just above one.
+            1 => (
+                F80::new(sign | (1 + (next() % 30) as u16), sig),
+                F80::new(0x3fff, (1 << 63) | (next() >> 40)),
+                false,
+                adjust,
+                Flags::UNDERFLOW,
+            ),
+            // The same through log2(1 + x), x small.
+            2 => (
+                F80::new(sign | (1 + (next() % 30) as u16), sig),
+                F80::new(0x3fff - 40 - (next() % 60) as u16, next() | (1 << 63)),
+                true,
+                adjust,
+                Flags::UNDERFLOW,
+            ),
+            // And a tiny x under an ordinary y.
+            _ => (
+                F80::new(sign | (0x3fff - 8200 - (next() % 8000) as u16), sig),
+                F80::new(0x3fff - 8200 - (next() % 8000) as u16, next() | (1 << 63)),
+                true,
+                adjust,
+                Flags::UNDERFLOW,
+            ),
+        };
+        let (got, want) = if plus_one {
+            (
+                trapped::y_log2_1p_x(y, x, ext, env, BOTH),
+                super::y_log2_1p_x(shift(y, by), x, ext, env),
+            )
+        } else {
+            (
+                trapped::y_log2_x(y, x, ext, env, BOTH),
+                super::y_log2_x(shift(y, by), x, ext, env),
+            )
+        };
+        assert!(
+            got.flags.contains(raised),
+            "case {i}: {y:x?} {x:x?} {got:x?}"
+        );
+        assert!(
+            !want.flags.contains(Flags::OVERFLOW) && !want.flags.contains(Flags::UNDERFLOW),
+            "case {i}: the scaled result is in range"
+        );
+        assert_eq!(got.value, want.value, "case {i}");
+        assert_eq!(got.rounded_up, want.rounded_up, "case {i}");
+        assert_eq!(got.flags, want.flags | raised, "case {i}");
+        if raised == Flags::OVERFLOW {
+            over += 1;
+        } else {
+            under += 1;
+        }
+    }
+    assert_eq!((over, under), (100, 300));
+    // An exact product leaves the range exactly: 2^16383 * log2(4).
+    assert_eq!(
+        trapped::y_log2_x(
+            F80::new(0x7ffe, 1 << 63),
+            F80::new(0x4001, 1 << 63),
+            ext,
+            x87,
+            BOTH
+        ),
+        rr(0x1fff, 1 << 63, Flags::OVERFLOW, false)
+    );
+}
+
+#[test]
+fn with_nothing_unmasked_or_nothing_out_of_range_the_result_is_the_ordinary_one() {
+    let ext = Precision::Extended;
+    let x87 = Env::X87;
+    let values = [
+        F80::new(0x3fff, 1 << 63),
+        F80::new(0xbffe, 0xc90f_daa2_2168_c235),
+        F80::new(0x4005, 0xa000_0000_0000_0001),
+        F80::new(0, 1),
+        F80::new(0x7ffe, u64::MAX),
+        F80::ZERO,
+        F80::INFINITY,
+        F80::INDEFINITE,
+        F80::new(0x4000, 1),
+    ];
+    for a in values {
+        for unmasked in [Flags::NONE, Flags::INEXACT, BOTH] {
+            // Only the first two are everything-masked; with both unmasked
+            // the comparison holds wherever the masked result is in range —
+            // which a denormal is not, even one that is exact and so no
+            // masked underflow (`y log2(1 + 1)` is `y`).
+            let same = |got: Elementary, want: Elementary| {
+                let out = want.flags.contains(Flags::OVERFLOW)
+                    || want.flags.contains(Flags::UNDERFLOW)
+                    || (want.value.exp_field() == 0 && want.value.sig != 0);
+                if unmasked != BOTH || !out {
+                    assert_eq!(got, want, "{a:x?} {unmasked:?}");
+                }
+            };
+            same(trapped::sin(a, ext, x87, unmasked), super::sin(a, ext, x87));
+            same(trapped::cos(a, ext, x87, unmasked), super::cos(a, ext, x87));
+            same(trapped::tan(a, ext, x87, unmasked), super::tan(a, ext, x87));
+            same(
+                trapped::exp2m1(a, ext, x87, unmasked),
+                super::exp2m1(a, ext, x87),
+            );
+            for b in values {
+                same(
+                    trapped::atan2(a, b, ext, x87, unmasked),
+                    super::atan2(a, b, ext, x87),
+                );
+                same(
+                    trapped::y_log2_x(a, b, ext, x87, unmasked),
+                    super::y_log2_x(a, b, ext, x87),
+                );
+                same(
+                    trapped::y_log2_1p_x(a, b, ext, x87, unmasked),
+                    super::y_log2_1p_x(a, b, ext, x87),
+                );
+            }
+        }
+    }
+}
